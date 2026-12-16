@@ -104,6 +104,24 @@ async fn instruction_driven_engine_checks_the_description_and_ignores_voice() {
         assert_eq!(error(&bytes), ("invalid_request_error".into(), Some("instructions".into())));
     }
 
+    for voice in [
+        None,
+        Some(json!(null)),
+        Some(json!(false)),
+        Some(json!(42)),
+        Some(json!(["alloy"])),
+        Some(json!({})),
+        Some(json!({"id": 1})),
+    ] {
+        let mut body = json!({"model": "sim", "input": "Hello.", "instructions": "A low, slow voice."});
+        if let Some(voice) = voice {
+            body["voice"] = voice;
+        }
+        let (status, _, bytes) = post(&app, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(error(&bytes), ("invalid_request_error".into(), Some("voice".into())), "{body}");
+    }
+
     for voice in [json!("alloy"), json!({"id": "not-a-preset"})] {
         let body = json!({"model": "sim", "input": "Hello.", "voice": voice,
                           "instructions": "A low, slow voice.", "extra": {"frames": 1}});

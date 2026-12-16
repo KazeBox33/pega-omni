@@ -47,7 +47,7 @@ pub struct Delivery {
 struct Body {
     model: String,
     input: String,
-    voice: Voice,
+    voice: Option<Voice>,
     #[serde(default)]
     instructions: Value,
     #[serde(default)]
@@ -73,6 +73,7 @@ struct Body {
 enum Voice {
     Name(String),
     Object { id: String },
+    Invalid(serde::de::IgnoredAny),
 }
 
 /// An OpenAI-shaped error response.
@@ -165,6 +166,9 @@ fn framing(name: Option<&str>) -> Result<Framing, ApiError> {
 /// Parses a request body against what the engine serves.
 pub fn parse(bytes: &[u8], info: &EngineInfo) -> Result<(Speech, Delivery), ApiError> {
     let body: Body = serde_json::from_slice(bytes).map_err(|e| ApiError::invalid(None, e.to_string()))?;
+    let Some(Voice::Name(voice) | Voice::Object { id: voice }) = body.voice else {
+        return Err(ApiError::invalid(Some("voice"), "expected a voice name or an object with a string `id`".into()));
+    };
     let instructions = serde_json::from_value(body.instructions)
         .map_err(|e| ApiError::invalid(Some("instructions"), e.to_string()))?;
     if body.model != info.model {
@@ -172,9 +176,6 @@ pub fn parse(bytes: &[u8], info: &EngineInfo) -> Result<(Speech, Delivery), ApiE
     }
     let delivery =
         Delivery { format: format(body.response_format.as_deref())?, framing: framing(body.stream_format.as_deref())? };
-    let voice = match body.voice {
-        Voice::Name(v) | Voice::Object { id: v } => v,
-    };
     let draft = Draft {
         input: body.input,
         voice,
