@@ -91,12 +91,12 @@ decoder. It forces the recorded audio codes for all four cases. On the final
 step the CustomVoice regression checks that the serving sampler draws EOS at
 `u=0.5`. The VoiceDesign cases force the official terminal token.
 
-On 2026-11-25, `f2d4bfc` passed all four replays on an RTX 5090 with nvcc
-13.0.88. The recorder used Qwen3-TTS at `022e286b`, PyTorch 2.11.0+cu130,
-BF16 and SDPA. Each replay used two lockstep streams and one stream that
-started seven frames later. That revision forced all four terminal tokens.
-A CPU replay of the final reference logits at `u=0.5` drew EOS for CustomVoice
-English and an audio code for VoiceDesign Chinese.
+On 2026-12-17, the default build of `e91b34c` passed all four replays on an
+RTX 5090 with nvcc 13.0.88. The archived references were recorded on
+2026-11-25 with Qwen3-TTS at `022e286b`, PyTorch 2.11.0+cu130, BF16 and
+SDPA. Each replay used two lockstep streams and one stream that started
+seven frames later. The comparison checks the shape of every reference
+tensor and rejects incomplete rows and undefined cosine scores.
 
 | Checkpoint / case | Codec frames | Lockstep waveform SNR | Late stream waveform SNR |
 |---|---:|---:|---:|
@@ -115,8 +115,13 @@ uv run --with 'openai==3.37.0' tools/openai_sdk_check.py \
 ```
 
 The official OpenAI Python SDK 3.37.0 passed against the GPU server, covering
-WAV, PCM, SSE, model and voice metadata, and invalid descriptions. In an
-intelligibility spot check, multilingual Whisper small transcribed six served
+WAV, PCM, SSE, model and voice metadata, and invalid descriptions. Both PCM
+and SSE completed at the 8,192-token step limit and returned HTTP 400 at
+8,193. With `--kv-gib 1`, the same two paths accepted 1,152 prompt tokens
+plus 8,192 reserved frames and rejected one extra prompt token. The next
+valid request completed in both cases.
+
+In an intelligibility spot check, multilingual Whisper small transcribed six served
 clips (short, medium and long in each language). Its transcripts differed by
 1 of 65 English words (singular versus plural) and 13 of 112 Chinese characters
 before script normalization. Twelve of the Chinese differences are
