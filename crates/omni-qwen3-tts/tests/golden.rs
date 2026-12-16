@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 
+use anyhow::ensure;
 use omni_qwen3_tts::config::ModelType;
 use omni_qwen3_tts::model::Draw;
 use omni_qwen3_tts::model::GROUPS;
@@ -56,13 +57,14 @@ impl Golden {
         }
     }
 
-    fn f32(&self, name: &str) -> (Vec<usize>, Vec<f32>) {
-        let t = self.file.host(name).unwrap();
-        (t.shape, t.data)
+    fn f32(&self, name: &str, shape: &[usize]) -> Vec<f32> {
+        self.file.expect(name, shape).unwrap().data
     }
 
-    fn i32(&self, name: &str) -> Vec<i32> {
-        self.file.ints(name).unwrap()
+    fn ids(&self, name: &str) -> Vec<i32> {
+        let ids = self.file.ints(name).unwrap();
+        assert_eq!(self.file.shape(name).unwrap(), [ids.len()], "{name} shape");
+        ids
     }
 }
 
@@ -77,11 +79,32 @@ fn argmax(v: &[f32]) -> usize {
 }
 
 /// Worst per-row cosine and the fraction of rows whose argmax agrees.
-fn agreement(ours: &[f32], theirs: &[f32], width: usize) -> (f64, f64) {
-    let pairs: Vec<_> = ours.chunks(width).zip(theirs.chunks(width)).collect();
-    let worst = pairs.iter().map(|(a, b)| cosine(a, b)).fold(1.0, f64::min);
-    let agree = pairs.iter().filter(|(a, b)| argmax(a) == argmax(b)).count() as f64 / pairs.len() as f64;
-    (worst, agree)
+fn agreement(ours: &[f32], theirs: &[f32], width: usize) -> anyhow::Result<(f64, f64)> {
+    ensure!(ours.len() == theirs.len(), "expected {} values, got {}", theirs.len(), ours.len());
+    ensure!(width > 0 && !ours.is_empty() && ours.len().is_multiple_of(width), "expected whole rows of width {width}");
+    let mut worst = 1.0_f64;
+    let mut matches = 0;
+    for (row, (a, b)) in ours.chunks(width).zip(theirs.chunks(width)).enumerate() {
+        let score = cosine(a, b);
+        // min would discard NaN, including when a forced final step has all-zero logits.
+        ensure!(score.is_finite(), "non-finite values or zero norm at row {row}");
+        worst = worst.min(score);
+        matches += usize::from(argmax(a) == argmax(b));
+    }
+    Ok((worst, matches as f64 / (ours.len() / width) as f64))
+}
+
+#[test]
+fn agreement_checks_every_row_including_the_terminal_step() {
+    let reference = [1., 0., 0., 1.];
+    assert_eq!(agreement(&reference, &reference, 2).unwrap(), (1., 1.));
+    assert!(agreement(&reference[..2], &reference, 2).is_err());
+    assert!(agreement(&reference[..3], &reference[..3], 2).is_err());
+    for value in [0., f32::NAN, f32::INFINITY] {
+        let invalid = [1., 0., 0., value];
+        assert!(agreement(&invalid, &reference, 2).is_err());
+        assert!(agreement(&reference, &invalid, 2).is_err());
+    }
 }
 
 /// Three streams of the same prompt and frames: `a` and `b` in lockstep
@@ -99,29 +122,28 @@ fn matches_the_official_run() {
     assert_eq!(config.model.tts_model_type, golden.model_type, "golden checkpoint family");
 
     let text_ids = model.tokenizer.assistant(&golden.text);
-    assert_eq!(text_ids, golden.i32("text_ids"), "tokenizer ids");
+    assert_eq!(text_ids, golden.ids("text_ids"), "tokenizer ids");
     let voice = prompt::voice(&config.model, &golden.speaker, &golden.language).unwrap();
     let instruct = if golden.model_type == ModelType::VoiceDesign {
         let instructions = golden.instructions.as_deref().expect("VoiceDesign golden needs instructions");
         let ids = model.tokenizer.instruct(instructions);
-        assert_eq!(ids, golden.i32("instruct_ids"), "instruction tokenizer ids");
+        assert_eq!(ids, golden.ids("instruct_ids"), "instruction tokenizer ids");
         Some(ids)
     } else {
         None
     };
     let prompt = prompt::assemble(&config.model, voice, &text_ids, instruct.as_deref());
-    let (embed_shape, embeds) = golden.f32("prefill_embeds");
-    assert_eq!(prompt.len(), embed_shape[0], "prompt length");
-
-    let frames: Vec<[i32; GROUPS]> = golden.i32("codes").chunks(GROUPS).map(|c| c.try_into().unwrap()).collect();
+    let codes = golden.file.ints("codes").unwrap();
+    let (frames, remainder) = codes.as_chunks::<GROUPS>();
     let n = frames.len();
-    let (_, talker_logits) = golden.f32("talker_logits");
-    let (_, predictor_logits) = golden.f32("predictor_logits");
+    assert!(n > 0 && remainder.is_empty(), "expected complete audio frames");
+    assert_eq!(golden.file.shape("codes").unwrap(), [n, GROUPS], "reference codes shape");
     let t = &config.model.talker_config;
     let (h, vocab, p_vocab) = (t.stack.hidden_size, t.stack.vocab_size, t.code_predictor_config.vocab_size);
     let spf = config.samples_per_frame;
-    assert_eq!(talker_logits.len(), (n + 1) * vocab, "reference must include the terminal EOS-step logits");
-    assert_eq!(predictor_logits.len(), n * (GROUPS - 1) * p_vocab, "reference predictor logits per frame");
+    let embeds = golden.f32("prefill_embeds", &[prompt.len(), h]);
+    let talker_logits = golden.f32("talker_logits", &[n + 1, vocab]);
+    let predictor_logits = golden.f32("predictor_logits", &[n, GROUPS - 1, p_vocab]);
 
     let mut seqs: Vec<Seq> = (0..3).map(|_| model.open(prompt.len(), n + 1).unwrap().unwrap()).collect();
     let starts = [0, 0, LAG];
@@ -162,7 +184,8 @@ fn matches_the_official_run() {
             if who[0] == 0 {
                 let t = at[0].unwrap();
                 if t == 0 {
-                    let (worst, _) = agreement(&model.embeds(prompt.len()).unwrap(), &embeds, h);
+                    let (worst, _) =
+                        agreement(&model.embeds(prompt.len()).unwrap(), &embeds, h).expect("prompt embeddings");
                     eprintln!("prompt embeddings: worst cosine {worst:.6}");
                     assert!(worst > 0.999, "prompt embeddings diverge: worst cosine {worst}");
                 }
@@ -174,14 +197,14 @@ fn matches_the_official_run() {
         }
     }
 
-    let (worst, agree) = agreement(&ours_talker, &talker_logits, vocab);
+    let (worst, agree) = agreement(&ours_talker, &talker_logits, vocab).expect("talker logits");
     eprintln!("talker logits: worst cosine {worst:.5}, argmax agreement {agree:.3}");
     assert!(worst > 0.999 && agree > 0.95, "talker logits diverge");
-    let (worst, agree) = agreement(&ours_predictor, &predictor_logits, p_vocab);
+    let (worst, agree) = agreement(&ours_predictor, &predictor_logits, p_vocab).expect("predictor logits");
     eprintln!("predictor logits: worst cosine {worst:.5}, argmax agreement {agree:.3}");
     assert!(worst > 0.998 && agree > 0.9, "predictor logits diverge");
 
-    let (_, reference) = golden.f32("wav");
+    let reference = golden.f32("wav", &[n * spf]);
     assert_eq!(wav[0], wav[1], "two streams of the same frames in one batch decode differently");
     for (name, audio) in [("streamed waveform", &wav[0]), ("lagging stream", &wav[2])] {
         let snr = snr(audio, &reference);
