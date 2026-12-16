@@ -102,8 +102,8 @@ pub struct Model {
     pad: Lease,
     limits: Limits,
     max_seqs: usize,
-    /// The most pages the running sequences may hold.
-    pages_max: usize,
+    /// Single-request KV capacity with no other requests running.
+    pub(crate) max_seq_tokens: usize,
 }
 
 impl Model {
@@ -127,21 +127,23 @@ impl Model {
         rt.load_weights(&tensors)?;
         rt.issue("init", &BTreeMap::new())?;
         let pad = rt.lease(1)?;
-        Ok(Self { config, tokenizer, rt, pad, limits, max_seqs, pages_max })
+        // The runtime rounds capacity down to whole pages. The graph padding
+        // lease keeps its page even when the request queue is empty.
+        let max_seq_tokens = rt.max_seq_tokens().min((rt.capacity() as usize).saturating_sub(pad.tokens()));
+        Ok(Self { config, tokenizer, rt, pad, limits, max_seqs, max_seq_tokens })
     }
 
     /// A sequence of a `prompt`-token prompt and up to `frames` frames, or
     /// why not: `Busy` and `Remapping` pass, the rest never will.
     pub fn open(&mut self, prompt: usize, frames: usize) -> Result<Result<Seq, Denied>> {
+        if prompt.saturating_add(frames) > self.max_seq_tokens {
+            return Ok(Err(Denied::ExceedsPool));
+        }
         let lease = match self.rt.lease(prompt + frames) {
             Ok(l) => l,
             Err(kern_runtime::Error::Denied(d)) => return Ok(Err(d)),
             Err(e) => return Err(e.into()),
         };
-        if self.rt.pages_used() > self.pages_max {
-            let alone = lease.page_ids().len() + self.pad.page_ids().len();
-            return Ok(Err(if alone > self.pages_max { Denied::ExceedsPool } else { Denied::Busy }));
-        }
         Ok(Ok(Seq { lease, prompt, frames: 0 }))
     }
 

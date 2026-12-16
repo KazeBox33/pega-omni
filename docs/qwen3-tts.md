@@ -14,11 +14,17 @@ voice-clone fixtures prepared for subsequent Base support.
 Start `pega-omni qwen3-tts --model-path <checkpoint> --model Qwen3-TTS-12Hz-1.7B-VoiceDesign`
 to serve the VoiceDesign checkpoint. Describe the voice in `instructions` using
 1–512 characters and at least one non-whitespace character. Invalid
-descriptions return HTTP 400 with `param: "instructions"`. The checkpoint
-advertises no preset voices and ignores the `voice` argument.
-`--max-step-tokens` caps the complete tokenized prompt. HTTP 400 names
-`input` if the text and its template already exceed the limit, or
-`instructions` if adding the description crosses it.
+descriptions return HTTP 400 with `param: "instructions"`. The API still
+requires `voice` as a string or an object with a string `id`. VoiceDesign
+advertises no preset voices and ignores the value. Use `"alloy"` as a placeholder.
+
+For both checkpoints the complete tokenized prompt must fit `--max-step-tokens`.
+The prompt and the reserved output frames must also fit the KV cache after
+deducting the graph's padding page. A request that cannot fit even on an idle
+engine gets HTTP 400 before streaming begins. The error names `input` if the
+text, template and frame reservation already exceed a limit, or `instructions`
+if adding the description crosses it. Requests that fit but need pages held
+by other streams wait their turn.
 
 ```python
 from openai import OpenAI

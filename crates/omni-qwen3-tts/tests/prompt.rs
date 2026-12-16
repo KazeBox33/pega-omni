@@ -98,7 +98,7 @@ fn step_budget_counts_both_tracks_as_one_position_and_names_the_field_that_overf
         let voice = prompt::voice(&model, "alloy", language).unwrap();
         let base = prompt::assemble(&model, voice, TEXT, None);
         let full = prompt::assemble(&model, voice, TEXT, Some(INSTRUCT));
-        let checked = |limit| prompt::assemble_with_budget(&model, voice, TEXT, Some(INSTRUCT), limit);
+        let checked = |limit| prompt::assemble_with_budget(&model, voice, TEXT, Some(INSTRUCT), limit, 1024, 80);
 
         assert_eq!(checked(full.len()).unwrap(), full);
         for budget in [base.len(), full.len() - 1] {
@@ -107,5 +107,22 @@ fn step_budget_counts_both_tracks_as_one_position_and_names_the_field_that_overf
             assert_eq!(error.message, format!("{} prompt tokens exceed the per-step limit of {budget}", full.len()));
         }
         assert_eq!(checked(base.len() - 1).unwrap_err().param, "input");
+    }
+}
+
+#[test]
+fn prompt_and_reserved_frames_must_fit_together_even_on_an_idle_engine() {
+    for (kind, speaker) in [("voice_design", "alloy"), ("custom_voice", "ryan")] {
+        let model = model(kind);
+        let voice = prompt::voice(&model, speaker, "auto").unwrap();
+        let base = prompt::assemble(&model, voice, TEXT, None).len();
+        let full = base + INSTRUCT.len();
+        let checked = |capacity| prompt::assemble_with_budget(&model, voice, TEXT, Some(INSTRUCT), 128, capacity, 80);
+        assert_eq!(checked(full + 80).unwrap().len(), full);
+        let error = checked(full + 79).unwrap_err();
+        assert_eq!(error.param, "instructions");
+        assert!(error.message.contains("KV capacity"));
+        assert_eq!(checked(base + 79).unwrap_err().param, "input");
+        assert_eq!(checked(79).unwrap_err().param, "input");
     }
 }

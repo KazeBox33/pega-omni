@@ -111,24 +111,30 @@ pub fn assemble(model: &Model, voice: Voice, text: &[i32], instruct: Option<&[i3
     p
 }
 
-/// Checks the actual assembled positions, including the language and role tokens.
+/// Prefill must fit a step and leave room in KV for the full frame reservation.
 /// Attribute overflow to the description only when the text would fit on its own.
 pub fn assemble_with_budget(
     model: &Model,
     voice: Voice,
     text: &[i32],
     instruct: Option<&[i32]>,
-    max_tokens: usize,
+    max_step_tokens: usize,
+    max_seq_tokens: usize,
+    frame_cap: usize,
 ) -> Result<Prompt, Invalid> {
     let prompt = assemble(model, voice, text, instruct);
     let total = prompt.len();
-    if total > max_tokens {
+    let kv_budget = max_seq_tokens.saturating_sub(frame_cap);
+    let limit = max_step_tokens.min(kv_budget);
+    if total > limit {
         let input_tokens = total - instruct.map_or(0, <[i32]>::len);
-        let (param, tokens) = if input_tokens > max_tokens { ("input", input_tokens) } else { ("instructions", total) };
-        return Err(Invalid {
-            param,
-            message: format!("{tokens} prompt tokens exceed the per-step limit of {max_tokens}"),
-        });
+        let (param, tokens) = if input_tokens > limit { ("input", input_tokens) } else { ("instructions", total) };
+        let message = if kv_budget < max_step_tokens {
+            format!("{tokens} prompt tokens and {frame_cap} reserved frames exceed the KV capacity of {max_seq_tokens}")
+        } else {
+            format!("{tokens} prompt tokens exceed the per-step limit of {max_step_tokens}")
+        };
+        return Err(Invalid { param, message });
     }
     Ok(prompt)
 }
